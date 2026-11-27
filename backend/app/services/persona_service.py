@@ -88,12 +88,19 @@ def _q_to_item(item):
 
 def _obj_to_item(item):
     """Coerce an objection into {objection, response}."""
+    if isinstance(item, str):
+        left, sep, right = item.partition(":")
+        if not sep:
+            left, sep, right = item.partition(" - ")
+        obj = (left if sep else item).strip()
+        resp = right.strip() if sep else item.strip()
+        return {"objection": obj, "response": resp} if obj else None
     if isinstance(item, dict):
         d = dict(item)
         if not d.get("objection"):
-            d["objection"] = d.get("concern") or ""
+            d["objection"] = d.get("concern") or d.get("challenge") or d.get("title") or ""
         if not d.get("response"):
-            d["response"] = d.get("answer") or d.get("mitigation") or ""
+            d["response"] = d.get("answer") or d.get("mitigation") or d.get("how_to_handle") or d.get("response_strategy") or d.get("handling") or ""
         if not d.get("objection") or not d.get("response"):
             return None
         return {"objection": str(d["objection"]), "response": str(d["response"])}
