@@ -42,6 +42,99 @@ def _parse_loose_json(text: str) -> dict:
     candidate = re.sub(r",\s*([\}\]])", r"\1", text[start : end + 1])
     return json.loads(candidate, strict=False)
 
+
+def _vp_to_str(item):
+    """Flatten a {title, description} dict value prop into a plain string."""
+    if isinstance(item, dict):
+        t, d = item.get("title"), item.get("description")
+        if t and d:
+            return f"{t}: {d}"
+        return d or t or ""
+    return str(item)
+
+
+def _fa_to_item(item):
+    """Coerce a focus area into {title, description}."""
+    if isinstance(item, str):
+        t, _, d = item.partition(":")
+        return {"title": t.strip() or item.strip(), "description": d.strip() or item.strip()}
+    if isinstance(item, dict):
+        d = dict(item)
+        d.setdefault("title", d.get("name") or "")
+        d.setdefault("description", d.get("detail") or d.get("title") or "")
+        if not d.get("title"):
+            return None
+        return {"title": str(d["title"]), "description": str(d["description"])}
+    return None
+
+
+def _q_to_item(item):
+    """Coerce a question into {category, question, purpose}, filling missing fields."""
+    if isinstance(item, str):
+        return {"category": "Discovery", "question": item, "purpose": "Discovery"}
+    if isinstance(item, dict):
+        q = dict(item)
+        q.setdefault("category", "Discovery")
+        q.setdefault("purpose", q.get("category") or "Discovery")
+        if not q.get("question"):
+            return None
+        return {
+            "category": str(q["category"]),
+            "question": str(q["question"]),
+            "purpose": str(q["purpose"]),
+        }
+    return None
+
+
+def _obj_to_item(item):
+    """Coerce an objection into {objection, response}."""
+    if isinstance(item, dict):
+        d = dict(item)
+        if not d.get("objection"):
+            d["objection"] = d.get("concern") or ""
+        if not d.get("response"):
+            d["response"] = d.get("answer") or d.get("mitigation") or ""
+        if not d.get("objection") or not d.get("response"):
+            return None
+        return {"objection": str(d["objection"]), "response": str(d["response"])}
+    return None
+
+
+def _normalize_playbook(data: dict) -> dict:
+    """Coerce fields the model keeps returning in the wrong shape (dict vs str, missing keys)."""
+    fa = data.get("focus_areas")
+    if isinstance(fa, list):
+        data["focus_areas"] = [x for x in (_fa_to_item(i) for i in fa) if x]
+    qs = data.get("questions")
+    if isinstance(qs, list):
+        data["questions"] = [x for x in (_q_to_item(i) for i in qs) if x]
+    vp = data.get("value_props")
+    if isinstance(vp, list):
+        data["value_props"] = [_vp_to_str(i) for i in vp]
+    ob = data.get("objection_handling")
+    if isinstance(ob, list):
+        data["objection_handling"] = [x for x in (_obj_to_item(i) for i in ob) if x]
+    return data
+
+
+async def _raw_json_fallback(llm, messages) -> "PersonaPlaybookOutput":
+    """Direct invocation with strict JSON instruction, then loose parse + validate."""
+    fallback_messages = list(messages) + [
+        HumanMessage(
+            content=(
+                "IMPORTANT: return ONLY one valid JSON object with keys "
+                "focus_areas, questions, value_props, objection_handling. "
+                "value_props must be an array of plain strings. "
+                "Start with '{' and end with '}'. No markdown, no commentary."
+            )
+        )
+    ]
+    resp = await llm.ainvoke(fallback_messages)
+    text = resp.content if hasattr(resp, "content") else str(resp)
+    if isinstance(text, list):
+        text = "".join(c.get("text", "") if isinstance(c, dict) else str(c) for c in text)
+    return PersonaPlaybookOutput.model_validate(_normalize_playbook(_parse_loose_json(str(text))))
+
 PERSONA_SYSTEM_PROMPT = """You are a Principal Enterprise Presales & B2B Strategy Consultant at Magna.
 Your job is to generate an in-depth, tactical meeting playbook tailored specifically to a target stakeholder's Seniority Level and Department.
 
@@ -66,6 +159,11 @@ Language & Completeness Requirements:
   3. value_props: 3-4 compelling value proposition points.
   4. objection_handling: 2-3 common stakeholder objections paired with persuasive consultative responses.
 - NEVER omit any section or return empty lists under any circumstances.
+
+Output format (STRICT):
+- Respond with a single valid JSON object matching the requested schema.
+- Start your response with '{' and end with '}'.
+- NO markdown fences, NO prose, NO tables. "value_props" MUST be an array of plain strings.
 """
 
 
@@ -115,7 +213,7 @@ async def generate_persona_playbook(
             ],
         }
 
-    llm = get_chat_llm(temperature=0.3)
+    llm = get_chat_llm(temperature=0.3, json_mode=True)
     structured_llm = llm.with_structured_output(PersonaPlaybookOutput)
 
     user_prompt = f"""Target Opportunity Context:
@@ -163,19 +261,27 @@ Please generate the comprehensive meeting playbook. Provide 3-4 focus areas, 5-7
                 # Recovery path (same pattern as kyc_invoker): the model often wraps the
                 # JSON in markdown/prose which breaks structured-output parsing; re-parse
                 # the raw payload hidden in the ValidationError.
+                logger.warning(f"[Persona Service] structured output failed: {str(struct_err)[:160]}")
                 raw = _extract_raw_from_error(struct_err)
-                if raw is None:
-                    raise
-                logger.info(f"[Persona Service] JSON recovery from structured-output failure: {str(struct_err)[:120]}")
-                if isinstance(raw, (dict, list)):
-                    result = PersonaPlaybookOutput.model_validate(raw)
-                else:
-                    result = PersonaPlaybookOutput.model_validate(_parse_loose_json(raw))
+                recovered = False
+                if raw is not None:
+                    try:
+                        if isinstance(raw, (dict, list)):
+                            result = PersonaPlaybookOutput.model_validate(_normalize_playbook(raw))
+                        else:
+                            result = PersonaPlaybookOutput.model_validate(_normalize_playbook(_parse_loose_json(raw)))
+                        recovered = True
+                        logger.info("[Persona Service] JSON recovery from error payload succeeded")
+                    except Exception as rec_err:
+                        logger.warning(f"[Persona Service] error-payload recovery failed: {str(rec_err)[:160]}")
+                if not recovered:
+                    # Final fallback (kyc_invoker pattern): plain invocation + loose parse.
+                    result = await _raw_json_fallback(llm, current_messages)
 
             if isinstance(result, PersonaPlaybookOutput):
                 parsed = result.model_dump()
             elif isinstance(result, dict):
-                parsed = result
+                parsed = _normalize_playbook(result)
             elif hasattr(result, "model_dump"):
                 parsed = result.model_dump()
             elif hasattr(result, "dict"):
