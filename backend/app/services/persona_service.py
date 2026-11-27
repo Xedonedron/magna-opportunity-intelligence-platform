@@ -1,7 +1,9 @@
 """Target Persona Playbook Generation Service using LLM with Structured Output."""
 
 import asyncio
+import json
 import logging
+import re
 import uuid
 from typing import Optional
 
@@ -11,6 +13,34 @@ from app.schemas.persona import PersonaPlaybookOutput
 from app.services.ai_usage_service import record_ai_usage, estimate_tokens
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_raw_from_error(err: Exception):
+    """Pull raw LLM payload out of a pydantic ValidationError from structured output."""
+    try:
+        errs = err.errors()
+        if errs and isinstance(errs, list):
+            inp = errs[0].get("input")
+            if isinstance(inp, str) and inp.strip():
+                return inp
+            if isinstance(inp, (dict, list)):
+                return inp
+    except Exception:
+        pass
+    return getattr(err, "llm_output", None)
+
+
+def _parse_loose_json(text: str) -> dict:
+    """Parse JSON from model output wrapped in markdown fences or prose."""
+    text = text.strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)(?:```|$)", text, re.IGNORECASE)
+    if fence and fence.group(1).strip():
+        text = fence.group(1).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError(f"No JSON object found in model response: {text[:120]}")
+    candidate = re.sub(r",\s*([\}\]])", r"\1", text[start : end + 1])
+    return json.loads(candidate, strict=False)
 
 PERSONA_SYSTEM_PROMPT = """You are a Principal Enterprise Presales & B2B Strategy Consultant at Magna.
 Your job is to generate an in-depth, tactical meeting playbook tailored specifically to a target stakeholder's Seniority Level and Department.
@@ -127,7 +157,21 @@ Please generate the comprehensive meeting playbook. Provide 3-4 focus areas, 5-7
                     )
                 )
 
-            result = await structured_llm.ainvoke(current_messages)
+            try:
+                result = await structured_llm.ainvoke(current_messages)
+            except Exception as struct_err:
+                # Recovery path (same pattern as kyc_invoker): the model often wraps the
+                # JSON in markdown/prose which breaks structured-output parsing; re-parse
+                # the raw payload hidden in the ValidationError.
+                raw = _extract_raw_from_error(struct_err)
+                if raw is None:
+                    raise
+                logger.info(f"[Persona Service] JSON recovery from structured-output failure: {str(struct_err)[:120]}")
+                if isinstance(raw, (dict, list)):
+                    result = PersonaPlaybookOutput.model_validate(raw)
+                else:
+                    result = PersonaPlaybookOutput.model_validate(_parse_loose_json(raw))
+
             if isinstance(result, PersonaPlaybookOutput):
                 parsed = result.model_dump()
             elif isinstance(result, dict):
